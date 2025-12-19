@@ -1,0 +1,163 @@
+trigger:
+  branches:
+    include:
+      - feature/*
+      - main
+
+parameters:
+  - name: environment
+    displayName: Select Environments
+    type: string
+    default: dev
+    values:
+      - dev
+      - prod
+
+variables:
+  work_dir: environment/${{ parameters.environment }}
+
+stages:
+
+# ---------------------------------------------------------
+# Stage 1: Terraform Init & Plan
+# ---------------------------------------------------------
+- stage: TerraformInitToPlan
+  displayName: "Terraform Init & Plan"
+  pool: dhua-dhua_new
+  jobs:
+    - job: terraforminittoplan
+      displayName: "Terraform Init → Validate → Plan"
+      steps:
+        - checkout: self
+
+        # Download Secure tfvars File
+        - task: DownloadSecureFile@1
+          name: tfvarsfile
+          displayName: "Download dev.tfvars"
+          inputs:
+            secureFile: 'dev.tfvars'
+
+        # Terraform Installer
+        - task: TerraformInstaller@0
+          displayName: Terraform Installer
+          inputs:
+            terraformVersion: '1.3.1'
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(work_dir)'
+            backendServiceArm: 'ajay_nov_dhua'
+            backendAzureRmStorageAccountName: 'ajay12345'
+            backendAzureRmContainerName: 'ajaycontainer'
+            backendAzureRmKey: 'terraform.tfstate'
+
+        # Terraform Validate
+        - task: TerraformTask@5
+          displayName: Terraform Validate
+          inputs:
+            provider: 'azurerm'
+            command: 'validate'
+            workingDirectory: '$(work_dir)'
+
+        # Terraform Plan WITH var-file
+        - task: TerraformTask@5
+          displayName: Terraform Plan
+          inputs:
+            provider: 'azurerm'
+            command: 'plan'
+            workingDirectory: '$(work_dir)'
+            commandOptions: '-var-file=$(tfvarsfile.secureFilePath)'
+            environmentServiceNameAzureRM: 'ajay_nov_dhua'
+
+# ---------------------------------------------------------
+# Stage 2: Security Scanning (Trivy + Tfsec)
+# ---------------------------------------------------------
+- stage: SecurityTools
+  displayName: "Security Scan Stage"
+  dependsOn: TerraformInitToPlan
+  condition: succeeded()
+  pool: dhua-dhua_new
+  jobs:
+    - job: SecurityTools
+      displayName: "Run Trivy + Tfsec"
+      steps:
+        - checkout: self
+
+        - task: trivy@2
+          displayName: "Trivy Scan"
+          inputs:
+            version: 'latest'
+            type: 'repository'
+            target: '$(work_dir)'
+            severities: 'MEDIUM'
+            failOnSeverityThreshold: 'MEDIUM'
+
+        - task: tfsec@1
+          displayName: "Tfsec Scan"
+          inputs:
+            version: 'v1.26.0'
+            dir: '$(work_dir)'
+
+# ---------------------------------------------------------
+# Stage 3: Manual Approval (Only for main)
+# ---------------------------------------------------------
+- stage: ManualValidation
+  displayName: "Manual Approval Stage"
+  dependsOn: SecurityTools
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+  pool: server
+  jobs:
+    - job: ManualValidation
+      displayName: "Manual Approval"
+      steps:
+        - task: ManualValidation@1
+          displayName: "Approval Required"
+          inputs:
+            notifyUsers: 'ajayawasthi041@gmail.com'
+
+# ---------------------------------------------------------
+# Stage 4: Terraform Apply
+# ---------------------------------------------------------
+- stage: TerraformInitToApply
+  displayName: "Terraform Init & Apply"
+  dependsOn: ManualValidation
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+  pool: dhua-dhua_new
+  jobs:
+    - job: TerraformInitToApply
+      displayName: "Apply Infra"
+      steps:
+        - checkout: self
+
+        # Download Secure tfvars file again (new job → must re-download)
+        - task: DownloadSecureFile@1
+          name: tfvarsfile
+          displayName: "Download dev.tfvars"
+          inputs:
+            secureFile: 'dev.tfvars'
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init (Apply Stage)
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(work_dir)'
+            backendServiceArm: 'ajay_nov_dhua'
+            backendAzureRmStorageAccountName: 'ajay12345'
+            backendAzureRmContainerName: 'ajaycontainer'
+            backendAzureRmKey: 'terraform.tfstate'
+
+        # Terraform Apply WITH var-file
+        - task: TerraformTask@5
+          displayName: Terraform Apply
+          inputs:
+            provider: 'azurerm'
+            command: 'apply'
+            workingDirectory: '$(work_dir)'
+            commandOptions: '-var-file=$(tfvarsfile.secureFilePath) -auto-approve'
+            environmentServiceNameAzureRM: 'ajay_nov_dhua'
